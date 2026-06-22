@@ -21,7 +21,10 @@ Long videos are expensive in three ways: upload memory, analysis memory, and CPU
 - **Analysis proxy** — `proxy.py` transcodes the upload once into a tiny 240p / 15 fps / 16 kHz clip. All detection runs on the proxy (fast, low memory); timestamps map 1:1 back to the original.
 - **Cheap, accurate cutting** — `video_cutter.py` cuts the full-quality original, re-encoding only the *highlight seconds* (not the whole match), so assembly stays fast and frame-accurate regardless of source size. A **Fast cut** option switches to `ffmpeg -c copy` (instant, but keyframe-snapped).
 - **Cheap re-runs** — the proxy is cached per upload, so tweaking sliders re-analyzes instantly without rebuilding it.
+- **Paste a URL instead of uploading** — the **From URL** source downloads the video server-side with `yt-dlp`, so multi-GB matches never pass through the browser.
 - **Deploy on Hugging Face Spaces** (free CPU ≈ 16 GB RAM) rather than Streamlit Community Cloud (≈ 1 GB) for the memory headroom whole matches need.
+
+See **[DEPLOY.md](DEPLOY.md)** for step-by-step free deployment instructions.
 
 ## How it works
 

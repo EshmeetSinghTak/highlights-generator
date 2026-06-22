@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -57,46 +59,97 @@ def _safe_name(name: str) -> str:
     return cleaned or "upload.mp4"
 
 
-uploaded = st.file_uploader("Upload a video", type=["mp4", "mov", "mkv", "avi"])
+def _download_url(url: str, dest_dir: Path) -> str:
+    """Download a video from a URL with yt-dlp into `dest_dir`, returning the
+    local path. Requires an http(s) URL — this both rejects junk input and
+    stops the URL being parsed as a yt-dlp flag (further guarded by `--`)."""
+    url = url.strip()
+    if not re.match(r"^https?://", url, re.IGNORECASE):
+        raise ValueError("URL must start with http:// or https://")
+    out_tmpl = str(dest_dir / "download.%(ext)s")
+    cmd = [
+        sys.executable, "-m", "yt_dlp",   # use the venv's yt-dlp regardless of PATH
+        "-f", "bv*+ba/b",                 # best video+audio, else best single file
+        "--merge-output-format", "mp4",
+        "--no-playlist",
+        "-o", out_tmpl,
+        "--", url,
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    files = sorted(dest_dir.glob("download.*"))
+    if not files:
+        raise RuntimeError("Download produced no file.")
+    return str(files[0])
 
-if not uploaded:
+
+# ── 1. Choose a source ────────────────────────────────────────────────
+src_mode = st.radio(
+    "Source", ["Upload file", "From URL"], horizontal=True,
+    help="Paste a URL to avoid uploading multi-GB matches through the browser — "
+         "the server downloads it directly.",
+)
+
+source_id: str | None = None
+uploaded = None
+url = ""
+if src_mode == "Upload file":
+    uploaded = st.file_uploader("Upload a video", type=["mp4", "mov", "mkv", "avi"])
+    if uploaded:
+        source_id = f"upload:{_safe_name(uploaded.name)}:{len(uploaded.getbuffer())}"
+else:
+    url = st.text_input("Video URL", placeholder="https://…  (YouTube, direct link, etc.)")
+    if url.strip():
+        source_id = f"url:{url.strip()}"
+
+if not source_id:
     st.info(
-        "Upload a match video to begin. Large files are supported, but on a "
+        "Provide a match video to begin. Large sources are supported, but on a "
         "free server processing time scales with video length — a full match "
         "can take several minutes. The first analysis builds a small proxy; "
         "after that, tweaking sliders re-analyzes almost instantly."
     )
     st.stop()
 
-size_mb = len(uploaded.getbuffer()) / (1024 * 1024)
-if size_mb > SOFT_SIZE_WARN_MB:
-    st.warning(
-        f"This file is **{size_mb:.0f} MB**. Processing may be slow and memory "
-        "intensive on a free tier. If it stalls, try a shorter clip or a "
-        "lower-resolution export."
-    )
-
-# Persist the upload + proxy across reruns, keyed by file identity, so moving a
-# slider doesn't re-upload or rebuild the (expensive) proxy.
-file_key = f"{_safe_name(uploaded.name)}:{len(uploaded.getbuffer())}"
-if st.session_state.get("file_key") != file_key:
+# ── 2. Materialize the source locally (cached per source across reruns) ──
+if st.session_state.get("source_id") != source_id:
     tmpdir = Path(tempfile.mkdtemp(prefix="hl_"))
-    in_path = tmpdir / _safe_name(uploaded.name)
-    if not in_path.resolve().is_relative_to(tmpdir.resolve()):
-        st.error("Invalid file name.")
+    try:
+        if uploaded is not None:
+            in_path = tmpdir / _safe_name(uploaded.name)
+            if not in_path.resolve().is_relative_to(tmpdir.resolve()):
+                st.error("Invalid file name.")
+                st.stop()
+            in_path.write_bytes(uploaded.getvalue())
+        else:
+            with st.status("Downloading video (yt-dlp)…", expanded=False) as s:
+                in_path = Path(_download_url(url, tmpdir))
+                s.update(label="Download complete ✓", state="complete")
+    except ValueError as e:
+        st.error(str(e))
         st.stop()
-    in_path.write_bytes(uploaded.getvalue())
+    except subprocess.CalledProcessError as e:
+        st.error("Download failed. Check the URL is a public, supported video link.")
+        st.caption((e.stderr or b"").decode("utf-8", "replace")[-500:])
+        st.stop()
     st.session_state.update(
-        file_key=file_key, tmpdir=str(tmpdir), in_path=str(in_path), proxy_path=None
+        source_id=source_id, tmpdir=str(tmpdir), in_path=str(in_path), proxy_path=None
     )
 
 in_path = Path(st.session_state["in_path"])
 tmpdir = Path(st.session_state["tmpdir"])
+size_mb = in_path.stat().st_size / (1024 * 1024)
+
+if size_mb > SOFT_SIZE_WARN_MB:
+    st.warning(
+        f"This video is **{size_mb:.0f} MB**. Processing may be slow and memory "
+        "intensive on a free tier. If it stalls, try a shorter clip or a "
+        "lower-resolution source."
+    )
 
 if size_mb <= PREVIEW_MAX_MB:
     st.video(str(in_path))
 else:
-    st.caption(f"▶️ Original preview skipped ({size_mb:.0f} MB — too large to stream back).")
+    st.caption(f"▶️ Source preview skipped ({size_mb:.0f} MB — too large to stream back).")
 
 if st.button("Generate highlights", type="primary"):
     # 1) Build a small analysis proxy once per upload (cached in session).
