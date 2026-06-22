@@ -4,3 +4,10 @@
 [server]
 maxUploadSize = 2048   # MB
 maxMessageSize = 2048   # MB
+
+# When the app is embedded in an iframe (e.g. the Hugging Face Space page), the
+# XSRF cookie becomes a blocked third-party cookie and file uploads fail. The
+# app is stateless with no accounts, so relaxing XSRF/CORS here is a safe trade
+# to make uploads work both embedded and at the direct *.hf.space URL.
+enableXsrfProtection = false
+enableCORS = false
