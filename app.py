@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+import re
 import tempfile
 from pathlib import Path
 
 import streamlit as st
 
 from highlights import (
+    build_analysis_proxy,
     build_highlights_reel,
     combine_signals,
     detect_audio_peaks,
     detect_motion_peaks,
 )
+
+# Whole-match videos are big and slow to process on a free CPU. Above this we
+# still allow it, but warn the user it may be slow / memory-hungry.
+SOFT_SIZE_WARN_MB = 300
+PREVIEW_MAX_MB = 60  # don't stream huge originals back into the browser player
 
 st.set_page_config(page_title="Highlights Generator", page_icon="🎬", layout="wide")
 st.title("🎬 Highlights Generator")
@@ -20,7 +27,7 @@ with st.sidebar:
     st.header("Detection settings")
     audio_thresh = st.slider("Audio sensitivity (z-score)", 0.5, 3.0, 1.5, 0.1)
     motion_thresh = st.slider("Motion sensitivity (z-score)", 0.5, 3.0, 1.2, 0.1)
-    sample_every = st.slider("Motion: sample every N frames", 1, 15, 5)
+    sample_every = st.slider("Motion: sample every N frames", 1, 15, 3)
     st.divider()
     st.header("Reel assembly")
     audio_w = st.slider("Audio weight", 0.0, 1.0, 0.5, 0.05)
@@ -31,78 +38,136 @@ with st.sidebar:
     pad_after = st.slider("Pad after (sec)", 0.0, 10.0, 3.0, 0.5)
     merge_gap = st.slider("Merge gap (sec)", 0.0, 10.0, 1.5, 0.5)
     min_seg = st.slider("Min segment length (sec)", 0.5, 10.0, 2.0, 0.5)
+    st.divider()
+    fast_cut = st.checkbox(
+        "Fast cut (no re-encode)", value=False,
+        help="Off (default): frame-accurate cuts — only the highlight seconds "
+             "are re-encoded, so it stays cheap even for a whole match. "
+             "On: stream-copy (instant) but cuts snap to keyframes and may "
+             "overshoot on videos with sparse keyframes.",
+    )
+
+
+def _safe_name(name: str) -> str:
+    """Strip any directory components and unsafe characters from an upload's
+    filename, so it can't escape the temp dir or smuggle an argv flag into
+    ffmpeg (e.g. a name starting with '-')."""
+    base = Path(name).name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base).lstrip("-")
+    return cleaned or "upload.mp4"
+
 
 uploaded = st.file_uploader("Upload a video", type=["mp4", "mov", "mkv", "avi"])
 
-if uploaded:
+if not uploaded:
+    st.info(
+        "Upload a match video to begin. Large files are supported, but on a "
+        "free server processing time scales with video length — a full match "
+        "can take several minutes. The first analysis builds a small proxy; "
+        "after that, tweaking sliders re-analyzes almost instantly."
+    )
+    st.stop()
+
+size_mb = len(uploaded.getbuffer()) / (1024 * 1024)
+if size_mb > SOFT_SIZE_WARN_MB:
+    st.warning(
+        f"This file is **{size_mb:.0f} MB**. Processing may be slow and memory "
+        "intensive on a free tier. If it stalls, try a shorter clip or a "
+        "lower-resolution export."
+    )
+
+# Persist the upload + proxy across reruns, keyed by file identity, so moving a
+# slider doesn't re-upload or rebuild the (expensive) proxy.
+file_key = f"{_safe_name(uploaded.name)}:{len(uploaded.getbuffer())}"
+if st.session_state.get("file_key") != file_key:
     tmpdir = Path(tempfile.mkdtemp(prefix="hl_"))
-    in_path = tmpdir / uploaded.name
+    in_path = tmpdir / _safe_name(uploaded.name)
+    if not in_path.resolve().is_relative_to(tmpdir.resolve()):
+        st.error("Invalid file name.")
+        st.stop()
     in_path.write_bytes(uploaded.getvalue())
+    st.session_state.update(
+        file_key=file_key, tmpdir=str(tmpdir), in_path=str(in_path), proxy_path=None
+    )
+
+in_path = Path(st.session_state["in_path"])
+tmpdir = Path(st.session_state["tmpdir"])
+
+if size_mb <= PREVIEW_MAX_MB:
     st.video(str(in_path))
+else:
+    st.caption(f"▶️ Original preview skipped ({size_mb:.0f} MB — too large to stream back).")
 
-    if st.button("Generate highlights", type="primary"):
-        col1, col2 = st.columns(2)
+if st.button("Generate highlights", type="primary"):
+    # 1) Build a small analysis proxy once per upload (cached in session).
+    if not st.session_state.get("proxy_path"):
+        with st.status("Building analysis proxy (downscaling for speed)…", expanded=False) as s:
+            proxy = build_analysis_proxy(str(in_path), str(tmpdir / "proxy.mp4"))
+            st.session_state["proxy_path"] = proxy
+            s.update(label="Proxy ready ✓", state="complete")
+    proxy_path = st.session_state["proxy_path"]
 
-        with col1:
-            with st.status("Analyzing audio (librosa)…", expanded=False) as s:
-                audio_peaks, _audio_score, duration = detect_audio_peaks(
-                    str(in_path), threshold_std=audio_thresh
-                )
-                s.update(label=f"Audio: {len(audio_peaks)} peaks · duration {duration:.1f}s",
-                         state="complete")
+    col1, col2 = st.columns(2)
+    with col1:
+        with st.status("Analyzing audio (librosa)…", expanded=False) as s:
+            audio_peaks, _audio_score, duration = detect_audio_peaks(
+                proxy_path, threshold_std=audio_thresh
+            )
+            s.update(label=f"Audio: {len(audio_peaks)} peaks · duration {duration:.1f}s",
+                     state="complete")
 
-        with col2:
-            with st.status("Analyzing motion (OpenCV optical flow)…", expanded=False) as s:
-                progress = st.progress(0.0)
-                motion_peaks, _motion_score, _times = detect_motion_peaks(
-                    str(in_path),
-                    sample_every_n_frames=sample_every,
-                    threshold_std=motion_thresh,
-                    progress_cb=lambda p: progress.progress(p),
-                )
-                progress.progress(1.0)
-                s.update(label=f"Motion: {len(motion_peaks)} peaks",
-                         state="complete")
+    with col2:
+        with st.status("Analyzing motion (OpenCV optical flow)…", expanded=False) as s:
+            progress = st.progress(0.0)
+            motion_peaks, _motion_score, _times = detect_motion_peaks(
+                proxy_path,
+                sample_every_n_frames=sample_every,
+                threshold_std=motion_thresh,
+                progress_cb=lambda p: progress.progress(p),
+            )
+            progress.progress(1.0)
+            s.update(label=f"Motion: {len(motion_peaks)} peaks", state="complete")
 
-        segments = combine_signals(
-            audio_peak_times=audio_peaks,
-            motion_peak_times=motion_peaks,
-            duration=duration,
-            audio_weight=audio_w,
-            motion_weight=motion_w,
-            score_threshold=score_thresh,
-            pad_before=pad_before,
-            pad_after=pad_after,
-            merge_gap=merge_gap,
-            min_segment_len=min_seg,
+    segments = combine_signals(
+        audio_peak_times=audio_peaks,
+        motion_peak_times=motion_peaks,
+        duration=duration,
+        audio_weight=audio_w,
+        motion_weight=motion_w,
+        score_threshold=score_thresh,
+        pad_before=pad_before,
+        pad_after=pad_after,
+        merge_gap=merge_gap,
+        min_segment_len=min_seg,
+    )
+
+    if not segments:
+        st.warning("No highlights matched the current thresholds. Try lowering them.")
+    else:
+        st.subheader(f"Detected {len(segments)} highlight segments")
+        total = sum(e - s for s, e in segments)
+        st.write(f"Total reel length: **{total:.1f}s** (from a {duration:.1f}s source).")
+        st.dataframe(
+            {"#": list(range(1, len(segments) + 1)),
+             "start (s)": [round(s, 2) for s, _ in segments],
+             "end (s)":   [round(e, 2) for _, e in segments],
+             "len (s)":   [round(e - s, 2) for s, e in segments]},
+            use_container_width=True,
         )
 
-        if not segments:
-            st.warning("No highlights matched the current thresholds. Try lowering them.")
-        else:
-            st.subheader(f"Detected {len(segments)} highlight segments")
-            total = sum(e - s for s, e in segments)
-            st.write(f"Total reel length: **{total:.1f}s** (from a {duration:.1f}s source).")
-            st.dataframe(
-                {"#": list(range(1, len(segments) + 1)),
-                 "start (s)": [round(s, 2) for s, _ in segments],
-                 "end (s)":   [round(e, 2) for _, e in segments],
-                 "len (s)":   [round(e - s, 2) for s, e in segments]},
-                use_container_width=True,
+        with st.status("Cutting and merging with ffmpeg…", expanded=False) as s:
+            # Cut from the FULL-QUALITY original, not the proxy.
+            out_path = tmpdir / "highlights.mp4"
+            build_highlights_reel(
+                str(in_path), segments, str(out_path), reencode=not fast_cut
             )
+            s.update(label="Reel built ✓", state="complete")
 
-            with st.status("Cutting and merging with ffmpeg…", expanded=False) as s:
-                out_path = tmpdir / "highlights.mp4"
-                build_highlights_reel(str(in_path), segments, str(out_path))
-                s.update(label="Reel built ✓", state="complete")
-
-            st.success("Highlights reel ready.")
-            st.video(str(out_path))
-            st.download_button(
-                "⬇️ Download highlights.mp4",
-                data=out_path.read_bytes(),
-                file_name="highlights.mp4",
-                mime="video/mp4",
-            )
-else:
-    st.info("Upload a video to begin. Tip: shorter clips (under ~5 min) run much faster.")
+        st.success("Highlights reel ready.")
+        st.video(str(out_path))
+        st.download_button(
+            "⬇️ Download highlights.mp4",
+            data=out_path.read_bytes(),
+            file_name="highlights.mp4",
+            mime="video/mp4",
+        )

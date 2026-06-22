@@ -8,11 +8,11 @@ import librosa
 import numpy as np
 
 
-def _extract_audio_to_wav(video_path: str) -> str:
+def _extract_audio_to_wav(video_path: str, sample_rate: int = 16000) -> str:
     out = Path(tempfile.gettempdir()) / f"hl_audio_{Path(video_path).stem}.wav"
     cmd = [
         "ffmpeg", "-y", "-i", video_path,
-        "-vn", "-ac", "1", "-ar", "22050",
+        "-vn", "-ac", "1", "-ar", str(sample_rate),
         "-f", "wav", str(out),
     ]
     subprocess.run(cmd, check=True, capture_output=True)
@@ -24,9 +24,12 @@ def detect_audio_peaks(
     threshold_std: float = 1.5,
     frame_length: int = 2048,
     hop_length: int = 512,
+    sample_rate: int = 16000,
 ) -> tuple[np.ndarray, np.ndarray, float]:
-    wav_path = _extract_audio_to_wav(video_path)
-    y, sr = librosa.load(wav_path, sr=22050, mono=True)
+    # 16 kHz mono is ample for crowd-noise energy and keeps the in-memory
+    # audio array small enough for long (whole-match) videos.
+    wav_path = _extract_audio_to_wav(video_path, sample_rate)
+    y, sr = librosa.load(wav_path, sr=sample_rate, mono=True)
 
     rms = librosa.feature.rms(y=y, frame_length=frame_length, hop_length=hop_length)[0]
     db = librosa.amplitude_to_db(rms, ref=np.max)

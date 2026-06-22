@@ -1,0 +1,6 @@
+# Allow large match uploads. NOTE: the file is still buffered in server RAM
+# during upload, so the practical ceiling depends on the host's memory
+# (Hugging Face Spaces free CPU ~16 GB >> Streamlit Community Cloud ~1 GB).
+[server]
+maxUploadSize = 2048   # MB
+maxMessageSize = 2048   # MB
