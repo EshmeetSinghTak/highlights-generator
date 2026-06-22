@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ipaddress
 import re
+import socket
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlparse
 
 import streamlit as st
 
@@ -59,13 +62,40 @@ def _safe_name(name: str) -> str:
     return cleaned or "upload.mp4"
 
 
+def _assert_safe_url(url: str) -> None:
+    """Reject anything that isn't a public http(s) URL.
+
+    Beyond the scheme check (which also stops the URL being read as a yt-dlp
+    flag), this resolves the host and refuses private / loopback / link-local /
+    reserved addresses — blocking SSRF to internal services and cloud metadata
+    endpoints (e.g. 169.254.169.254).
+
+    Note: this is a best-effort pre-flight check; it does not fully close
+    DNS-rebinding or redirect-to-internal gaps, which would need a pinned
+    resolver or egress proxy. Adequate for a public hobby deployment.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("URL must start with http:// or https://")
+    host = (parsed.hostname or "").rstrip(".")
+    if not host:
+        raise ValueError("URL has no host.")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror:
+        raise ValueError("Could not resolve the URL's host.")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if (ip.is_private or ip.is_loopback or ip.is_link_local
+                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+            raise ValueError("Refusing to fetch a non-public address.")
+
+
 def _download_url(url: str, dest_dir: Path) -> str:
     """Download a video from a URL with yt-dlp into `dest_dir`, returning the
-    local path. Requires an http(s) URL — this both rejects junk input and
-    stops the URL being parsed as a yt-dlp flag (further guarded by `--`)."""
+    local path. Validates the URL is public first (see `_assert_safe_url`)."""
     url = url.strip()
-    if not re.match(r"^https?://", url, re.IGNORECASE):
-        raise ValueError("URL must start with http:// or https://")
+    _assert_safe_url(url)
     out_tmpl = str(dest_dir / "download.%(ext)s")
     cmd = [
         sys.executable, "-m", "yt_dlp",   # use the venv's yt-dlp regardless of PATH
@@ -127,9 +157,10 @@ if st.session_state.get("source_id") != source_id:
     except ValueError as e:
         st.error(str(e))
         st.stop()
-    except subprocess.CalledProcessError as e:
+    except subprocess.CalledProcessError:
+        # Don't surface yt-dlp's stderr to the client — it can echo fetched
+        # response bodies / internal details. Keep it server-side only.
         st.error("Download failed. Check the URL is a public, supported video link.")
-        st.caption((e.stderr or b"").decode("utf-8", "replace")[-500:])
         st.stop()
     st.session_state.update(
         source_id=source_id, tmpdir=str(tmpdir), in_path=str(in_path), proxy_path=None
