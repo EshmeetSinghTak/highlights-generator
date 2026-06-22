@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Local tooling / scratch artifacts
+.toolbin/
+.remember/
+
+# Sample media (large; not needed for deployment)
+samples/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
