@@ -25,7 +25,7 @@ Both read the same three files already in the repo:
    - **Owner**: you
    - **Space name**: `highlights-generator`
    - **License**: your choice (e.g. `mit`)
-   - **SDK**: **Streamlit**
+   - **SDK**: **Docker** (this repo ships a `Dockerfile` that installs ffmpeg and runs Streamlit)
    - **Hardware**: **CPU basic** (free)
    - Visibility: Public or Private
 3. The Space gives you a git URL. Push this repo to it:
@@ -45,8 +45,9 @@ Both read the same three files already in the repo:
 4. The Space builds automatically (installs ffmpeg + pip deps) and serves the
    app at `https://huggingface.co/spaces/<your-username>/highlights-generator`.
 
-The `README.md` YAML header (`sdk: streamlit`, `app_file: app.py`, …) is what
-tells the Space how to run it — keep it at the very top of the file.
+The `README.md` YAML header (`sdk: docker`, `app_port: 7860`, …) is what tells
+the Space how to run it — keep it at the very top of the file. The `Dockerfile`
+installs ffmpeg and launches Streamlit on port 7860.
 
 ---
 
