@@ -1,0 +1,4 @@
+# Dev/test deps only — NOT installed on the deployed Space (keeps the image lean).
+# Install with:  pip install -r requirements-dev.txt
+-r requirements.txt
+pytest>=8.0
